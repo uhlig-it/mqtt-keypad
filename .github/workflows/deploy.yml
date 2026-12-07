@@ -1,0 +1,15 @@
+name: deploy
+
+# Deploy the reader through uhlig-it/infrastructure. The reusable workflow checks
+# out this repo at the pushed ref, builds it on the controller, and runs
+# playbooks/services/keypad.yml against the keypad hosts.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  deploy:
+    uses: uhlig-it/infrastructure/.github/workflows/deploy.yml@main
+    with:
+      service: keypad
+    secrets: inherit

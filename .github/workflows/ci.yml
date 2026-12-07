@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: make test
+      - name: Vet
+        run: make vet
+      - name: Cross-build (linux/arm64 and linux/armv7)
+        run: |
+          make build GOOS=linux GOARCH=arm64
+          make build GOOS=linux GOARCH=arm GOARM=7

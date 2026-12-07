@@ -1,0 +1,5 @@
+# Build output
+/dist/
+# Test binaries and coverage
+*.test
+coverage.out
