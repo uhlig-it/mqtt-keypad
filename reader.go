@@ -10,13 +10,14 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-// reader wires the keypad, the PIN buffer and MQTT together. It never holds
-// or logs the configured alarm PIN: it only forwards completed attempts.
+// reader wires the keypad, the input state machine and MQTT together. It
+// never holds or logs the configured alarm PIN: it only forwards completed
+// attempts and command labels.
 type reader struct {
 	cfg    config
 	log    *slog.Logger
 	client mqtt.Client
-	buf    pinBuffer
+	input  keypadInput
 	led    *led
 }
 
@@ -100,37 +101,37 @@ func (r *reader) runDeviceLoop() {
 
 // onKey handles a single evdev event. Only key presses matter; releases and
 // auto-repeat (value 0 and 2) are ignored so held keys cannot flood the buffer.
+// The input state machine turns the keys into a plain PIN or a command; the
+// reader only publishes the completed result.
 func (r *reader) onKey(ev event) {
 	if ev.Type != evKey || ev.Value != 1 {
 		return
 	}
-	action, digit := mapKey(ev.Code)
-	switch action {
-	case keyDigit:
-		r.buf.Digit(digit)
-	case keyBackspaceAct:
-		r.buf.Backspace()
-	case keyClearAct:
-		r.buf.Clear()
-	case keySubmit:
-		pin := r.buf.Submit()
-		if pin == "" {
-			return
-		}
-		r.publishAttempt(pin)
+	action, value := mapKey(ev.Code)
+	pin, command, submit := r.input.handle(action, value)
+	if !submit {
+		return
+	}
+	if command != "" {
+		r.publish("", command)
+		return
+	}
+	if pin != "" {
+		r.publish(pin, r.cfg.Action)
 	}
 }
 
-// attempt is the input message. `action` is mandatory and comes from
-// configuration; the reader labels it but never interprets it.
+// attempt is the input message. `action` is mandatory: a plain PIN carries the
+// configured default action, while a command carries `cmd:0` or
+// `cmd:<channel><sign>`. The reader labels it but never interprets it.
 type attempt struct {
 	PIN    string `json:"pin"`
 	Device string `json:"device"`
 	Action string `json:"action"`
 }
 
-func (r *reader) publishAttempt(pin string) {
-	payload, err := json.Marshal(attempt{PIN: pin, Device: r.cfg.Device, Action: r.cfg.Action})
+func (r *reader) publish(pin, action string) {
+	payload, err := json.Marshal(attempt{PIN: pin, Device: r.cfg.Device, Action: action})
 	if err != nil {
 		r.log.Error("attempt marshal failed", "error", err)
 		return
@@ -161,8 +162,14 @@ func (r *reader) onResult(_ mqtt.Client, msg mqtt.Message) {
 		r.led.Pulse(3, 120*time.Millisecond)
 	case "locked":
 		r.led.Pulse(6, 120*time.Millisecond)
+	case "blocked":
+		r.led.Pulse(4, 200*time.Millisecond)
 	case "invalid":
 		r.led.Pulse(2, 200*time.Millisecond)
+	case "ignored":
+		// A command while armed, or a PIN typo labelled as a channel command,
+		// would otherwise be silent.
+		r.led.Pulse(1, 150*time.Millisecond)
 	}
 }
 

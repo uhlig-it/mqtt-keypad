@@ -29,11 +29,23 @@ func TestMapKeyDigits(t *testing.T) {
 	}
 }
 
+func TestMapKeySigns(t *testing.T) {
+	if _, sign := mapKey(keyKPPlus); sign != '+' {
+		t.Fatalf("keyKPPlus sign = %q, want +", sign)
+	}
+	if _, sign := mapKey(keyKPMinus); sign != '-' {
+		t.Fatalf("keyKPMinus sign = %q, want -", sign)
+	}
+}
+
 func TestMapKeyActions(t *testing.T) {
 	cases := []struct {
 		code uint16
 		want keyAction
 	}{
+		{keyKPAsterisk, keyCommandPrefix},
+		{keyKPPlus, keySign},
+		{keyKPMinus, keySign},
 		{keyKPEnter, keySubmit},
 		{keyEnter, keySubmit},
 		{keyBackspace, keyBackspaceAct},
