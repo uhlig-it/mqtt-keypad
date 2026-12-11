@@ -53,6 +53,16 @@ The binary is static (`CGO_ENABLED=0`), so the Pis need no runtime. The deploy p
 
 The reader connects **directly to opus**, not through the shop broker. That is the deliberate v1 exception in ADR 0003; ADR 0004 owns whether it later moves behind the shop broker and narrows the credential.
 
+## Label
+
+`label.typ` is the 5 × 9 cm portrait keypad label for the workshop alarm. It lists the disarm, arm and channel commands in German, with `PIN` as a placeholder; the actual PIN is never printed. Render it with Typst and print at 100% scale, without "fit to page":
+
+```sh
+typst compile label.typ label.pdf
+```
+
+The command table is owned by ADR 0006 in `uhlig-it/infrastructure` and the `mqtt-router` route file; update the label when the channel table changes.
+
 ## Security
 
 - The PIN never reaches this process. A compromised host can withhold or forge attempts, but it cannot learn the PIN from the reader.
