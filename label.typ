@@ -46,8 +46,6 @@
   [#keycap[PIN] #keycap[Enter]], [Alarm entschärfen],
   [#keycap[\*0] #keycap[Enter]], [Alarm scharfstellen],
   grid.cell(colspan: 2)[#v(1pt)],
-  [#keycap[1+] #keycap[Enter]], [Licht an],
-  [#keycap[1-] #keycap[Enter]], [Licht aus],
   [#keycap[2+] #keycap[Enter]], [Radio an],
   [#keycap[2-] #keycap[Enter]], [Radio aus],
   [#keycap[3+] #keycap[Enter]], [Strom an],
@@ -58,6 +56,6 @@
 #line(length: 100%, stroke: 0.5pt + luma(160))
 #v(2pt)
 #align(center)[
-  #text(size: 6pt, fill: luma(90))[1–3 und \*0 nur bei entschärftem Alarm.] \
+  #text(size: 6pt, fill: luma(90))[2–3 und \*0 nur bei entschärftem Alarm.] \
   #text(size: 6pt, fill: luma(90))[Radio: 2+/2- = Umschalten.]
 ]

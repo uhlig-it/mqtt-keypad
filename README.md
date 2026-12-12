@@ -9,13 +9,13 @@ The reader deliberately does **not** hold or compare the configured alarm PIN. T
 - **Device discovery by id and capability.** The receiver is matched by USB vendor/product (`062a:4101` by default) and by the presence of the keypad key codes, not by `/dev/input/eventN`, because the receiver re-enumerates and the event number changes.
 - **Exclusive grab.** The device is opened read/write and grabbed with `EVIOCGRAB`, so no other reader receives events. `triggerhappy` must be masked on the host (the Ansible role does this).
 - **Memory-only buffer.** Digits are accumulated in memory, capped at 32, and cleared on submission. Partial attempts are never written to disk. `Backspace` deletes one digit; `Esc`/`Delete` clears the buffer.
-- **One publish per attempt.** On Enter the reader publishes `{"pin":"…","device":"…","action":"disarm"}` for a plain PIN, `{"pin":"","device":"…","action":"cmd:0"}` for `*0`, or `{"pin":"","device":"…","action":"cmd:1-"}` for a channel command, at QoS 1, not retained. It never publishes individual digits and never logs the PIN or its length.
+- **One publish per attempt.** On Enter the reader publishes `{"pin":"…","device":"…","action":"disarm"}` for a plain PIN, `{"pin":"","device":"…","action":"cmd:0"}` for `*0`, or `{"pin":"","device":"…","action":"cmd:3-"}` for a channel command, at QoS 1, not retained. It never publishes individual digits and never logs the PIN or its length.
 - **LED feedback, best-effort.** It subscribes to `werkstatt/alarm/state` (blinks while `arming`/`pending`) and `werkstatt/keypad/result` (solid on `ok`, quick blink on `denied`/`locked`/`invalid`, four slow pulses on `blocked`, a single blink on `ignored`). If the keypad does not honor LED writes, nothing else changes.
 - **Supervision.** The reader publishes `online` retained on connect and configures `offline` as its MQTT will, so `shop-alarm` can expose the reader as a `keypad` attribute and raise `keypad_offline`.
 
 ## Commands
 
-The reader labels the action but does not interpret it. A plain digit sequence + `Enter` publishes `KEYPAD_ACTION` (default `disarm`); `*` `0` + `Enter` publishes `cmd:0` (arm); digits + `+`/`-` + `Enter` publish `cmd:<channel><sign>` (for example `1-` for lights off). `*` is accepted only when the buffer is empty, the first `+`/`-` wins, `Esc`/`Delete` clears, and `Backspace` in a command returns to PIN mode. `shop-alarm` gates the action and `mqtt-router` maps the channel to the device; the current channel table is on the keypad label (`label.typ`).
+The reader labels the action but does not interpret it. A plain digit sequence + `Enter` publishes `KEYPAD_ACTION` (default `disarm`); `*` `0` + `Enter` publishes `cmd:0` (arm); digits + `+`/`-` + `Enter` publish `cmd:<channel><sign>` (for example `3-` for power off). `*` is accepted only when the buffer is empty, the first `+`/`-` wins, `Esc`/`Delete` clears, and `Backspace` in a command returns to PIN mode. `shop-alarm` gates the action and `mqtt-router` maps the channel to the device; the current channel table is on the keypad label (`label.typ`).
 
 ## Configuration
 
