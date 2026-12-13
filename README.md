@@ -59,10 +59,12 @@ The reader connects **directly to opus**, not through the shop broker. That is t
 
 ## Label
 
-`label.typ` is the 5 × 9 cm portrait keypad label for the workshop alarm. It lists the disarm, arm and channel commands in German, with `PIN` as a placeholder; the actual PIN is never printed. Render it with Typst and print at 100% scale, without "fit to page":
+`label.typ` holds the 5 × 9 cm portrait keypad label artwork for the workshop alarm. It lists the disarm, arm and channel commands in German, with `PIN` as a placeholder; the actual PIN is never printed.
+
+For printing, `label-a4.typ` imports that artwork and places it on an A4 sheet with a dashed cutline and a 50 mm scale check. Print at 100 % ("Actual size", not "fit to page") and cut along the dashed line:
 
 ```sh
-typst compile label.typ label.pdf
+typst compile label-a4.typ label-a4.pdf
 ```
 
 The command table is owned by ADR 0006 in `uhlig-it/infrastructure` and the `mqtt-router` route file; update the label when the channel table changes.
