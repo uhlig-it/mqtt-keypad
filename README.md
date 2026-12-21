@@ -1,21 +1,22 @@
 # mqtt-keypad
 
-A small Go reader for a USB numeric keypad. It grabs the keypad exclusively with evdev, keeps the entered digits in memory, and publishes one completed attempt to MQTT when Enter is pressed. It is the Pi-side half of the local keypad path described in [ADR 0003](https://github.com/uhlig-it/infrastructure/blob/main/docs/adr/0003-keypad-pin-entry.md) and [ADR 0006](https://github.com/uhlig-it/infrastructure/blob/main/docs/adr/0006-keypad-commands-while-disarmed.md): it forwards a completed disarm attempt, an arm command, or a shop-channel command.
+A small Go reader for a USB numeric keypad. It grabs the keypad exclusively with evdev, keeps the entered digits in memory, verifies the alarm PIN locally, and publishes a signed command to MQTT when Enter is pressed. It is the Pi-side authenticator described in [ADR 0003](https://github.com/uhlig-it/infrastructure/blob/main/docs/adr/0003-keypad-pin-entry.md), [ADR 0006](https://github.com/uhlig-it/infrastructure/blob/main/docs/adr/0006-keypad-commands-while-disarmed.md) and [ADR 0009](https://github.com/uhlig-it/infrastructure/blob/main/docs/adr/0009-signed-alarm-commands.md): a plain PIN gates a signed disarm, while `*0` and channel commands are signed without a PIN.
 
-The reader deliberately does **not** hold or compare the configured alarm PIN. The PIN lives in `shop-alarm` on the trusted host (opus); this program only forwards a completed attempt or command and drives the NumLock LED from the result.
+The reader holds a random Ed25519 keypair and a PBKDF2-SHA256 PIN verifier on the shop Pi. The alarm service on opus stores only the public key and issues a fresh single-use challenge for each attempt; the PIN never leaves the process and is never published, logged or written to the verifier file.
 
 ## Design
 
 - **Device discovery by id and capability.** The receiver is matched by USB vendor/product (`062a:4101` by default) and by the presence of the keypad key codes, not by `/dev/input/eventN`, because the receiver re-enumerates and the event number changes.
 - **Exclusive grab.** The device is opened read/write and grabbed with `EVIOCGRAB`, so no other reader receives events. `triggerhappy` must be masked on the host (the Ansible role does this).
 - **Memory-only buffer.** Digits are accumulated in memory, capped at 32, and cleared on submission. Partial attempts are never written to disk. `Backspace` deletes one digit; `Esc`/`Delete` clears the buffer.
-- **One publish per attempt.** On Enter the reader publishes `{"pin":"…","device":"…","action":"disarm"}` for a plain PIN, `{"pin":"","device":"…","action":"cmd:0"}` for `*0`, or `{"pin":"","device":"…","action":"cmd:3-"}` for a channel command, at QoS 1, not retained. It never publishes individual digits and never logs the PIN or its length.
-- **LED feedback, best-effort.** It subscribes to `werkstatt/alarm/state` (blinks while `arming`/`pending`) and `werkstatt/keypad/result` (solid on `ok`, quick blink on `denied`/`locked`/`invalid`, four slow pulses on `blocked`, a single blink on `ignored`). If the keypad does not honor LED writes, nothing else changes.
+- **One signed attempt per Enter.** A plain PIN is verified locally (while the alarm is armed) and only then starts a challenge; `*0` and channel commands start a challenge directly. The reader publishes a challenge request, receives the nonce/expiry, signs the canonical envelope (`shop-alarm-signed-command-v1`) with its Ed25519 key, and publishes the proof. It never publishes individual digits or the PIN.
+- **Local PIN verifier and lockout.** The PIN is checked against a PBKDF2-HMAC-SHA256 verifier (600k iterations, random salt, 0600 file); wrong PINs increment the in-memory failure counter and apply the soft/hard lockout locally. A failed attempt is published to the alarm audit stream as a `keypad` event (`denied`/`locked`, with the failure count, never the PIN). A disarm from any front end clears the lockout.
+- **LED feedback, best-effort.** It subscribes to `werkstatt/alarm/state` (blinks while `arming`/`pending`) and `werkstatt/alarm/result` (solid on `ok`, quick blink on `denied`/`locked`/`invalid`/`expired`/`replayed`/`rate_limited`, four slow pulses on `blocked`, a single blink on `ignored`). If the keypad does not honor LED writes, nothing else changes.
 - **Supervision.** The reader publishes `online` retained on connect and configures `offline` as its MQTT will, so `shop-alarm` can expose the reader as a `keypad` attribute and raise `keypad_offline`.
 
 ## Commands
 
-The reader labels the action but does not interpret it. A plain digit sequence + `Enter` publishes `KEYPAD_ACTION` (default `disarm`); `*` `0` + `Enter` publishes `cmd:0` (arm); digits + `+`/`-` + `Enter` publish `cmd:<channel><sign>` (for example `3-` for power off). `*` is accepted only when the buffer is empty, the first `+`/`-` wins, `Esc`/`Delete` clears, and `Backspace` in a command returns to PIN mode. `shop-alarm` gates the action and `mqtt-router` maps the channel to the device; the current channel table is on the keypad label (`label.typ`).
+The reader labels the action but does not interpret it. A plain digit sequence + `Enter` verifies the PIN locally and signs `KEYPAD_ACTION` (default `disarm`); `*` `0` + `Enter` signs `cmd:0` (arm); digits + `+`/`-` + `Enter` sign `cmd:<channel><sign>` (for example `3-` for power off). `*` is accepted only when the buffer is empty, the first `+`/`-` wins, `Esc`/`Delete` clears, and `Backspace` in a command returns to PIN mode. `shop-alarm` gates the action and `mqtt-router` maps the channel to the device; the current channel table is on the keypad label (`label.typ`).
 
 ## Configuration
 
@@ -27,14 +28,26 @@ The systemd unit reads a root-owned environment file (rendered by the Ansible ro
 | `MQTT_USER`, `MQTT_PASSWORD` | – | the dedicated `keypad` broker credential |
 | `MQTT_CLIENT_ID` | `mqtt-keypad` | MQTT client id |
 | `TOPIC_PREFIX` | `werkstatt` | root of the topics |
-| `KEYPAD_TOPIC` | `<prefix>/keypad/input` | reader → opus completed attempt |
-| `KEYPAD_RESULT_TOPIC` | `<prefix>/keypad/result` | opus → reader attempt result |
+| `CHALLENGE_REQUEST_TOPIC` | `<prefix>/alarm/challenge/request` | reader → alarm challenge request |
+| `CHALLENGE_TOPIC` | `<prefix>/alarm/challenge` | alarm → reader nonce and expiry |
+| `PROOF_TOPIC` | `<prefix>/alarm/proof` | reader → alarm signed proof |
+| `RESULT_TOPIC` | `<prefix>/alarm/result` | alarm → reader command result |
 | `KEYPAD_AVAILABLE_TOPIC` | `<prefix>/keypad/available` | reader retained availability / LWT |
 | `ALARM_STATE_TOPIC` | `<prefix>/alarm/state` | retained alarm state (LED) |
+| `ALARM_EVENTS_TOPIC` | `<prefix>/alarm/events` | local PIN-denied/locked audit events (no PIN) |
 | `KEYPAD_ACTION` | `disarm` | action label for a plain PIN; `cmd:` labels are fixed by the input grammar |
-| `KEYPAD_DEVICE` | hostname | `device` label carried in the attempt |
+| `KEYPAD_DEVICE` | hostname | `device` label carried in the proof (audit only) |
+| `KEYPAD_KEY_ID` | `shop-keypad` | key id enrolled in the alarm's `SIGNER_KEYS` |
+| `KEYPAD_KEY_FILE` | `/var/lib/mqtt-keypad/keypair.json` | Ed25519 keypair file (0600, generated on first start) |
+| `KEYPAD_PIN_FILE` | `/var/lib/mqtt-keypad/pin.json` | PBKDF2 PIN verifier (0600) |
+| `KEYPAD_PIN` | – | optional initial/rotation PIN; derives or updates the verifier, never logged |
+| `KEYPAD_LOCKOUT_AFTER`, `KEYPAD_LOCKOUT` | `3`, `60s` | failures before the first lockout and its duration |
+| `KEYPAD_LOCKOUT_HARD_AFTER`, `KEYPAD_LOCKOUT_HARD` | `6`, `5m` | failures before the long lockout and its duration |
+| `KEYPAD_CHALLENGE_TIMEOUT` | `10s` | challenge/proof round-trip timeout |
 | `KEYPAD_VID`, `KEYPAD_PID` | `062a`, `4101` | USB id to match; `0` matches any |
 | `KEYPAD_RETRY_INTERVAL` | `3s` | retry cadence when the device is absent |
+
+`mqtt-keypad -pubkey` prints the `key_id=<base64url public key>` enrollment line for the alarm's `SIGNER_KEYS` without starting the reader.
 
 ## Build
 
@@ -71,8 +84,9 @@ The command table is owned by ADR 0006 in `uhlig-it/infrastructure` and the `mqt
 
 ## Security
 
-- The configured PIN never reaches this process. The reader sees the digits you type while assembling an attempt, so a compromised host can capture an entered PIN; it cannot learn the configured PIN from storage.
-- The broker credential on the Pi is scoped by ADR 0004; until that lands it is a normal broker credential.
+- The PIN verifier and signing key live on the shop Pi (ADR 0009 accepted limitation); the alarm stores only the public key. The PIN is checked locally and never reaches MQTT, logs or the audit stream. The reader sees the digits you type while assembling an attempt, so a compromised host can capture an entered PIN.
+- The private key is a 0600 file readable only by the keypad service; a copied key can sign without the PIN, so key custody and backup hygiene matter. Rotate by removing the keypair file and enrolling the new `-pubkey` line in the alarm.
+- A leaked MQTT credential can no longer forge arm/disarm commands: proofs need the private key and a fresh single-use challenge. Challenge issuance and invalid proofs are rate-limited by the alarm.
 - The reader logs connection state, device discovery and message results, but never the buffer, the PIN or its length.
 
 ## License
