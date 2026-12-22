@@ -21,29 +21,34 @@ func newLED() *led { return &led{} }
 // Attach points the LED at a freshly grabbed device and turns it off.
 func (l *led) Attach(d *inputDevice) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.dev = d
 	l.token++
-	l.mu.Unlock()
-	_ = d.writeLED(false)
+	if d != nil {
+		_ = d.writeLED(false)
+	}
 }
 
 // Detach stops animations and forgets the device.
 func (l *led) Detach() {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	d := l.dev
 	l.dev = nil
 	l.token++
-	l.mu.Unlock()
-	_ = d.writeLED(false)
+	if d != nil {
+		_ = d.writeLED(false)
+	}
 }
 
 // Off cancels any animation and turns the LED off.
 func (l *led) Off() {
 	l.mu.Lock()
-	d := l.dev
+	defer l.mu.Unlock()
 	l.token++
-	l.mu.Unlock()
-	_ = d.writeLED(false)
+	if l.dev != nil {
+		_ = l.dev.writeLED(false)
+	}
 }
 
 // Blink toggles the LED every interval until another command replaces it.
@@ -55,11 +60,10 @@ func (l *led) Blink(interval time.Duration) {
 	go func() {
 		on := false
 		for {
-			if !l.current(token) {
+			on = !on
+			if !l.set(token, on) {
 				return
 			}
-			on = !on
-			_ = d.writeLED(on)
 			time.Sleep(interval)
 		}
 	}()
@@ -74,30 +78,24 @@ func (l *led) Pulse(count int, interval time.Duration) {
 	}
 	go func() {
 		for i := 0; i < count; i++ {
-			if !l.current(token) {
+			if !l.set(token, i%2 == 0) {
 				return
 			}
-			_ = d.writeLED(i%2 == 0)
 			time.Sleep(interval)
 		}
-		if l.current(token) {
-			_ = d.writeLED(false)
-		}
+		l.set(token, false)
 	}()
 }
 
 // Solid holds the LED on for d, then turns it off.
 func (l *led) Solid(d time.Duration) {
-	dev, token := l.begin()
-	if dev == nil {
+	_, token := l.begin()
+	if !l.set(token, true) {
 		return
 	}
-	_ = dev.writeLED(true)
 	go func() {
 		time.Sleep(d)
-		if l.current(token) {
-			_ = dev.writeLED(false)
-		}
+		l.set(token, false)
 	}()
 }
 
@@ -108,8 +106,15 @@ func (l *led) begin() (*inputDevice, int) {
 	return l.dev, l.token
 }
 
-func (l *led) current(token int) bool {
+// set writes the LED for an animation only while it is still the current one.
+// The token check and the write happen under l.mu, so a cancel (Off, Attach,
+// Detach or another animation) cannot be overtaken by a late write.
+func (l *led) set(token int, on bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.dev != nil && l.token == token
+	if l.dev == nil || l.token != token {
+		return false
+	}
+	_ = l.dev.writeLED(on)
+	return true
 }
