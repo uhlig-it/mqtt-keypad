@@ -10,8 +10,8 @@ The reader holds a random Ed25519 keypair and a PBKDF2-SHA256 PIN verifier on th
 - **Exclusive grab.** The device is opened read/write and grabbed with `EVIOCGRAB`, so no other reader receives events. `triggerhappy` must be masked on the host (the Ansible role does this).
 - **Memory-only buffer.** Digits are accumulated in memory, capped at 32, and cleared on submission. Partial attempts are never written to disk. `Backspace` deletes one digit; `Esc`/`Delete` clears the buffer.
 - **One signed attempt per Enter.** A plain PIN is verified locally (while the alarm is armed) and only then starts a challenge; `*0` and channel commands start a challenge directly. The reader publishes a challenge request, receives the nonce/expiry, signs the canonical envelope (`shop-alarm-signed-command-v1`) with its Ed25519 key, and publishes the proof. It never publishes individual digits or the PIN.
-- **Local PIN verifier and lockout.** The PIN is checked against a PBKDF2-HMAC-SHA256 verifier (600k iterations, random salt, 0600 file); wrong PINs increment the in-memory failure counter and apply the soft/hard lockout locally. A failed attempt is published to the alarm audit stream as a `keypad` event (`denied`/`locked`, with the failure count, never the PIN). A disarm from any front end clears the lockout.
-- **LED feedback, best-effort.** It subscribes to `werkstatt/alarm/state` (blinks while `arming`/`pending`) and `werkstatt/alarm/result` (solid on `ok`, quick blink on `denied`/`locked`/`invalid`/`expired`/`replayed`/`rate_limited`, four slow pulses on `blocked`, a single blink on `ignored`). If the keypad does not honor LED writes, nothing else changes.
+- **Local PIN verifier and lockout.** The PIN is checked against a PBKDF2-HMAC-SHA256 verifier (600k iterations, random salt, 0600 file); wrong PINs increment the in-memory failure counter and apply the soft/hard lockout locally. A failed attempt is published to the alarm audit stream as a `keypad` event (`denied`/`locked`, with the failure count, never the PIN) and the bare result to `<prefix>/keypad/feedback` for `mqtt-router`. A disarm from any front end clears the lockout.
+- **No keypad LED feedback.** The wireless keypad ignores LED writes while it is asleep (it only honors them for roughly 400 ms after a key press), so the reader does not drive its NumLock LED. Physical feedback lives on the blink(1): `shop-alarm` drives arm/disarm/triggered colours and `mqtt-router` maps `<prefix>/keypad/feedback` (`denied`/`locked`) to a blink pattern. The reader still subscribes to `<prefix>/alarm/state` for PIN gating and lockout reset.
 - **Supervision.** The reader publishes `online` retained on connect and configures `offline` as its MQTT will, so `shop-alarm` can expose the reader as a `keypad` attribute and raise `keypad_offline`.
 
 ## Commands
@@ -33,8 +33,9 @@ The systemd unit reads a root-owned environment file (rendered by the Ansible ro
 | `PROOF_TOPIC` | `<prefix>/alarm/proof` | reader → alarm signed proof |
 | `RESULT_TOPIC` | `<prefix>/alarm/result` | alarm → reader command result |
 | `KEYPAD_AVAILABLE_TOPIC` | `<prefix>/keypad/available` | reader retained availability / LWT |
-| `ALARM_STATE_TOPIC` | `<prefix>/alarm/state` | retained alarm state (LED) |
+| `ALARM_STATE_TOPIC` | `<prefix>/alarm/state` | retained alarm state (PIN gating and lockout reset) |
 | `ALARM_EVENTS_TOPIC` | `<prefix>/alarm/events` | local PIN-denied/locked audit events (no PIN) |
+| `KEYPAD_FEEDBACK_TOPIC` | `<prefix>/keypad/feedback` | local `denied`/`locked` feedback for `mqtt-router`/blink(1) |
 | `KEYPAD_ACTION` | `disarm` | action label for a plain PIN; `cmd:` labels are fixed by the input grammar |
 | `KEYPAD_DEVICE` | hostname | `device` label carried in the proof (audit only) |
 | `KEYPAD_KEY_ID` | `shop-keypad` | key id enrolled in the alarm's `SIGNER_KEYS` |

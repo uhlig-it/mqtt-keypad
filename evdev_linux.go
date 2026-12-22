@@ -9,18 +9,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"unsafe"
 )
 
-// evdev event types and the LED the reader drives.
-const (
-	evSyn      = 0x00
-	evKey      = 0x01
-	evLED      = 0x11
-	ledNumLock = 0x00
-)
+// evdev event type the reader cares about.
+const evKey = 0x01
 
 // event is the decoded part of struct input_event the reader cares about.
 type event struct {
@@ -57,13 +51,11 @@ func ioctlPtr(fd, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 	return r1, nil
 }
 
-// inputDevice is one grabbed evdev device. Reads and LED writes are serialized
-// by mu because the read loop and the LED animations share the file.
+// inputDevice is one grabbed evdev device.
 type inputDevice struct {
 	path string
 	name string
 	f    *os.File
-	mu   sync.Mutex
 }
 
 // Name is the kernel's device name, for logs only.
@@ -184,26 +176,4 @@ func (d *inputDevice) readLoop(handler func(event)) error {
 			return err
 		}
 	}
-}
-
-// writeLED sets the NumLock LED, best-effort. A failure here never affects
-// the alarm path.
-func (d *inputDevice) writeLED(on bool) error {
-	if d == nil || d.f == nil {
-		return nil
-	}
-	var b [2 * eventSize]byte
-	binary.LittleEndian.PutUint16(b[typeOffset:], evLED)
-	binary.LittleEndian.PutUint16(b[codeOffset:], ledNumLock)
-	v := int32(0)
-	if on {
-		v = 1
-	}
-	binary.LittleEndian.PutUint32(b[valueOffset:], uint32(v))
-	binary.LittleEndian.PutUint16(b[eventSize+typeOffset:], evSyn)
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	_, err := d.f.Write(b[:])
-	return err
 }

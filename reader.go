@@ -20,7 +20,6 @@ type reader struct {
 	log      *slog.Logger
 	client   mqtt.Client
 	input    keypadInput
-	led      *led
 	pin      *pinVerifier
 	lockout  *pinLockout
 	key      *signingKey
@@ -36,7 +35,6 @@ func newReader(cfg config, key *signingKey, pin *pinVerifier) *reader {
 	return &reader{
 		cfg:      cfg,
 		log:      slog.Default().With("component", "reader"),
-		led:      newLED(),
 		pin:      pin,
 		lockout:  lockout,
 		key:      key,
@@ -48,9 +46,9 @@ func newReader(cfg config, key *signingKey, pin *pinVerifier) *reader {
 // paho retries in the background and the device loop keeps discovering the
 // keypad meanwhile.
 func (r *reader) startMQTT() {
-	// A clean session on purpose: the reader only needs live feedback, so a
-	// persistent session would replay stale result messages (and blink the LED
-	// for attempts it already missed).
+	// A clean session on purpose: the reader only needs live messages, so a
+	// persistent session would replay stale result messages for attempts it
+	// already missed.
 	opts := mqtt.NewClientOptions().
 		AddBroker(r.cfg.MQTTURL).
 		SetClientID(r.cfg.ClientID).
@@ -65,8 +63,8 @@ func (r *reader) startMQTT() {
 	}
 	opts.SetOnConnectHandler(func(c mqtt.Client) {
 		r.log.Info("connected to MQTT", "broker", r.cfg.MQTTURL)
-		// Retained online first, then subscribe for challenges/results and LED
-		// feedback. The will already covers a dead reader with retained
+		// Retained online first, then subscribe for challenges, results and the
+		// alarm state. The will already covers a dead reader with retained
 		// "offline".
 		c.Publish(r.cfg.AvailableTopic, 1, true, "online")
 		for _, sub := range []struct {
@@ -105,11 +103,9 @@ func (r *reader) runDeviceLoop() {
 			continue
 		}
 		r.log.Info("keypad grabbed", "path", dev.Path(), "name", dev.Name())
-		r.led.Attach(dev)
 
 		err = dev.readLoop(r.onKey)
 
-		r.led.Detach()
 		_ = dev.Close()
 		r.log.Warn("keypad read ended; retrying", "error", err, "retry", r.cfg.RetryInterval)
 		time.Sleep(r.cfg.RetryInterval)
@@ -147,7 +143,6 @@ func (r *reader) submitPIN(pin string) {
 	locked := r.lockout.locked()
 	r.mu.Unlock()
 	if state == "" || state == "disarmed" {
-		r.led.Pulse(1, 150*time.Millisecond)
 		return
 	}
 	if locked {
@@ -155,7 +150,6 @@ func (r *reader) submitPIN(pin string) {
 		failures := r.lockout.failures
 		r.mu.Unlock()
 		r.publishLocalEvent("locked", state, failures)
-		r.led.Pulse(6, 120*time.Millisecond)
 		return
 	}
 	if !r.pin.verify(pin) {
@@ -168,11 +162,6 @@ func (r *reader) submitPIN(pin string) {
 			result = "locked"
 		}
 		r.publishLocalEvent(result, state, failures)
-		if lockedNow {
-			r.led.Pulse(6, 120*time.Millisecond)
-		} else {
-			r.led.Pulse(3, 120*time.Millisecond)
-		}
 		return
 	}
 	r.mu.Lock()
@@ -186,7 +175,6 @@ func (r *reader) submitPIN(pin string) {
 func (r *reader) request(action string) {
 	reqID, req, ok := r.commands.start(action, r.cfg.Device)
 	if !ok {
-		r.led.Pulse(2, 200*time.Millisecond)
 		return
 	}
 	r.publishJSON(r.cfg.ChallengeRequestTopic, req)
@@ -195,9 +183,7 @@ func (r *reader) request(action string) {
 		r.timeoutTimer.Stop()
 	}
 	r.timeoutTimer = time.AfterFunc(r.cfg.AttemptTimeout, func() {
-		if r.commands.timeout(reqID) {
-			r.led.Pulse(2, 200*time.Millisecond)
-		}
+		r.commands.timeout(reqID)
 	})
 	r.mu.Unlock()
 }
@@ -213,7 +199,8 @@ func (r *reader) publishJSON(topic string, v any) {
 
 // publishLocalEvent records a PIN failure in the alarm audit stream without
 // publishing the PIN. The event has the same shape as shop-alarm's audit
-// events so the existing keypad notifications keep working.
+// events so the existing keypad notifications keep working. It also publishes
+// the bare result to the feedback topic for the router/blink(1) pattern.
 func (r *reader) publishLocalEvent(result, state string, failures int) {
 	rec := map[string]any{
 		"ts":    time.Now().Format(time.RFC3339),
@@ -232,6 +219,7 @@ func (r *reader) publishLocalEvent(result, state string, failures int) {
 		return
 	}
 	r.publishRaw(r.cfg.EventsTopic, payload)
+	r.publishRaw(r.cfg.FeedbackTopic, []byte(result))
 }
 
 func (r *reader) publishRaw(topic string, payload []byte) {
@@ -260,15 +248,14 @@ func (r *reader) onChallenge(_ mqtt.Client, msg mqtt.Message) {
 	r.publishJSON(r.cfg.ProofTopic, proof)
 }
 
-// onResult drives the LED from the alarm's result message and tracks the
-// alarm state carried by it.
+// onResult tracks the alarm state carried by the result message.
 func (r *reader) onResult(_ mqtt.Client, msg mqtt.Message) {
 	var res CommandResult
 	if err := json.Unmarshal(msg.Payload(), &res); err != nil {
 		r.log.Warn("unparsable command result", "error", err)
 		return
 	}
-	_, result, matched := r.commands.handleResult(res)
+	_, _, matched := r.commands.handleResult(res)
 	if !matched {
 		return
 	}
@@ -284,25 +271,10 @@ func (r *reader) onResult(_ mqtt.Client, msg mqtt.Message) {
 		}
 	}
 	r.mu.Unlock()
-
-	switch result {
-	case "ok":
-		r.led.Solid(1500 * time.Millisecond)
-	case "ignored":
-		r.led.Pulse(1, 150*time.Millisecond)
-	case "blocked":
-		r.led.Pulse(4, 200*time.Millisecond)
-	case "locked", "rate_limited":
-		r.led.Pulse(6, 120*time.Millisecond)
-	case "denied":
-		r.led.Pulse(3, 120*time.Millisecond)
-	default: // invalid, expired, replayed, unknown_key, ...
-		r.led.Pulse(2, 200*time.Millisecond)
-	}
 }
 
-// onAlarmState blinks while the alarm is waiting for a PIN and stops once it
-// leaves that window. A disarm from any front end clears the local lockout.
+// onAlarmState tracks the retained alarm state. A disarm from any front end
+// clears the local lockout.
 func (r *reader) onAlarmState(_ mqtt.Client, msg mqtt.Message) {
 	state := string(msg.Payload())
 	r.mu.Lock()
@@ -311,10 +283,4 @@ func (r *reader) onAlarmState(_ mqtt.Client, msg mqtt.Message) {
 		r.lockout.reset()
 	}
 	r.mu.Unlock()
-	switch state {
-	case "pending", "arming":
-		r.led.Blink(400 * time.Millisecond)
-	default:
-		r.led.Off()
-	}
 }

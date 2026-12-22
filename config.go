@@ -27,8 +27,9 @@ type config struct {
 	ResultTopic           string // alarm -> reader: command result
 
 	AvailableTopic  string // reader -> alarm: retained online/offline
-	AlarmStateTopic string // alarm -> reader: alarm state (LED)
+	AlarmStateTopic string // alarm -> reader: alarm state (PIN gating and lockout reset)
 	EventsTopic     string // reader -> alarm: local audit events (no PIN)
+	FeedbackTopic   string // reader -> router: local result feedback (denied/locked)
 
 	Action string // action label for a plain PIN (default disarm)
 	Device string // device label carried in the proof (audit only)
@@ -74,6 +75,7 @@ func loadConfig() (config, error) {
 		AvailableTopic:        env("KEYPAD_AVAILABLE_TOPIC", prefix+"/keypad/available"),
 		AlarmStateTopic:       env("ALARM_STATE_TOPIC", prefix+"/alarm/state"),
 		EventsTopic:           env("ALARM_EVENTS_TOPIC", prefix+"/alarm/events"),
+		FeedbackTopic:         env("KEYPAD_FEEDBACK_TOPIC", prefix+"/keypad/feedback"),
 		Action:                env("KEYPAD_ACTION", "disarm"),
 		Device:                env("KEYPAD_DEVICE", device),
 		KeyID:                 env("KEYPAD_KEY_ID", "shop-keypad"),
