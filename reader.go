@@ -134,9 +134,12 @@ func (r *reader) onKey(ev event) {
 	}
 }
 
-// submitPIN verifies the PIN locally. While the alarm is disarmed (or its
-// state is not known yet) the PIN is not compared, so the keypad is not a PIN
-// oracle while the shop is open.
+// submitPIN starts the challenge request and verifies the PIN in the
+// background. The challenge is requested concurrently with Argon2id so the
+// network round trip is hidden; no proof is signed until verification
+// succeeds. While the alarm is disarmed (or its state is not known yet) the
+// PIN is not compared, so the keypad is not a PIN oracle while the shop is
+// open.
 func (r *reader) submitPIN(pin string) {
 	r.mu.Lock()
 	state := r.alarmState
@@ -152,7 +155,23 @@ func (r *reader) submitPIN(pin string) {
 		r.publishLocalEvent("locked", state, failures)
 		return
 	}
-	if !r.pin.verify(pin) {
+	started := time.Now()
+	reqID, req, ok := r.commands.startUnverified(r.cfg.Action, r.cfg.Device)
+	if !ok {
+		return
+	}
+	r.publishRaw(r.cfg.FeedbackTopic, []byte("verifying"))
+	r.publishJSON(r.cfg.ChallengeRequestTopic, req)
+	r.armTimeout(reqID, r.cfg.Action, started)
+	go r.verifyPIN(reqID, pin, state, started)
+}
+
+func (r *reader) verifyPIN(reqID, pin, state string, started time.Time) {
+	verifyStart := time.Now()
+	ok := r.pin.verify(pin)
+	verifyDur := time.Since(verifyStart)
+	if !ok {
+		r.commands.cancel(reqID)
 		r.mu.Lock()
 		lockedNow := r.lockout.fail()
 		failures := r.lockout.failures
@@ -162,28 +181,45 @@ func (r *reader) submitPIN(pin string) {
 			result = "locked"
 		}
 		r.publishLocalEvent(result, state, failures)
+		r.log.Info("pin attempt", "result", result, "state", state, "failures", failures,
+			"verify_ms", verifyDur.Milliseconds(), "total_ms", time.Since(started).Milliseconds())
 		return
 	}
 	r.mu.Lock()
 	r.lockout.reset()
 	r.mu.Unlock()
-	r.request(r.cfg.Action)
+	proof, hasProof, pending := r.commands.markVerified(reqID, verifyDur)
+	if !pending {
+		r.log.Warn("pin verified after attempt ended", "action", r.cfg.Action,
+			"verify_ms", verifyDur.Milliseconds(), "total_ms", time.Since(started).Milliseconds())
+		return
+	}
+	if hasProof {
+		r.publishJSON(r.cfg.ProofTopic, proof)
+	}
 }
 
 // request starts one challenge/proof attempt and publishes the challenge
 // request. A new attempt while one is in flight is refused locally.
 func (r *reader) request(action string) {
+	started := time.Now()
 	reqID, req, ok := r.commands.start(action, r.cfg.Device)
 	if !ok {
 		return
 	}
 	r.publishJSON(r.cfg.ChallengeRequestTopic, req)
+	r.armTimeout(reqID, action, started)
+}
+
+func (r *reader) armTimeout(reqID, action string, started time.Time) {
 	r.mu.Lock()
 	if r.timeoutTimer != nil {
 		r.timeoutTimer.Stop()
 	}
 	r.timeoutTimer = time.AfterFunc(r.cfg.AttemptTimeout, func() {
-		r.commands.timeout(reqID)
+		if r.commands.timeout(reqID) {
+			r.log.Warn("attempt timed out", "action", action, "elapsed_ms", time.Since(started).Milliseconds())
+		}
 	})
 	r.mu.Unlock()
 }
@@ -248,14 +284,15 @@ func (r *reader) onChallenge(_ mqtt.Client, msg mqtt.Message) {
 	r.publishJSON(r.cfg.ProofTopic, proof)
 }
 
-// onResult tracks the alarm state carried by the result message.
+// onResult tracks the alarm state carried by the result message and logs the
+// per-stage timing breakdown (no PIN or key material).
 func (r *reader) onResult(_ mqtt.Client, msg mqtt.Message) {
 	var res CommandResult
 	if err := json.Unmarshal(msg.Payload(), &res); err != nil {
 		r.log.Warn("unparsable command result", "error", err)
 		return
 	}
-	_, _, matched := r.commands.handleResult(res)
+	timing, matched := r.commands.handleResult(res)
 	if !matched {
 		return
 	}
@@ -271,6 +308,22 @@ func (r *reader) onResult(_ mqtt.Client, msg mqtt.Message) {
 		}
 	}
 	r.mu.Unlock()
+	r.log.Info("attempt result",
+		"action", timing.Action,
+		"result", timing.Result,
+		"state", res.State,
+		"verify_ms", timing.VerifyDur.Milliseconds(),
+		"challenge_ms", msBetween(timing.Started, timing.ChallengeAt),
+		"result_ms", msBetween(timing.ProofAt, timing.ResultAt),
+		"total_ms", msBetween(timing.Started, timing.ResultAt),
+	)
+}
+
+func msBetween(start, end time.Time) int64 {
+	if start.IsZero() || end.IsZero() {
+		return -1
+	}
+	return end.Sub(start).Milliseconds()
 }
 
 // onAlarmState tracks the retained alarm state. A disarm from any front end
