@@ -8,9 +8,12 @@ import (
 )
 
 func TestPINVerifierDeriveAndVerify(t *testing.T) {
-	v, err := derivePIN("123456", 1000)
+	v, err := deriveArgon2PIN("123456", 1, 64, 1)
 	if err != nil {
-		t.Fatalf("derivePIN() error = %v", err)
+		t.Fatalf("deriveArgon2PIN() error = %v", err)
+	}
+	if v.version != 2 {
+		t.Fatalf("version = %d, want 2", v.version)
 	}
 	if !v.verify("123456") {
 		t.Fatal("correct PIN rejected")
@@ -20,6 +23,39 @@ func TestPINVerifierDeriveAndVerify(t *testing.T) {
 	}
 	if v.verify("12345") {
 		t.Fatal("short PIN accepted")
+	}
+}
+
+func TestLegacyPBKDF2VerifierStillVerifiesAndMigrates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin.json")
+	legacy, err := derivePBKDF2PIN("123456", 1000)
+	if err != nil {
+		t.Fatalf("derivePBKDF2PIN() error = %v", err)
+	}
+	if err := savePINFile(path, legacy); err != nil {
+		t.Fatalf("savePINFile() error = %v", err)
+	}
+	loaded, err := loadPINFile(path)
+	if err != nil {
+		t.Fatalf("loadPINFile() error = %v", err)
+	}
+	if loaded.version != 1 || !loaded.verify("123456") {
+		t.Fatal("legacy v1 verifier no longer verifies")
+	}
+	// KEYPAD_PIN is the source of truth: a matching v1 verifier is migrated.
+	migrated, err := loadOrCreatePIN(path, "123456")
+	if err != nil {
+		t.Fatalf("loadOrCreatePIN() migration error = %v", err)
+	}
+	if migrated.version != 2 || !migrated.verify("123456") {
+		t.Fatal("migrated verifier is not a working v2 verifier")
+	}
+	reloaded, err := loadPINFile(path)
+	if err != nil {
+		t.Fatalf("loadPINFile() after migration error = %v", err)
+	}
+	if reloaded.version != 2 || !reloaded.verify("123456") {
+		t.Fatal("migrated v2 verifier was not persisted")
 	}
 }
 

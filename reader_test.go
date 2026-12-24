@@ -98,3 +98,118 @@ func TestPublishLocalEventPublishesAuditAndFeedback(t *testing.T) {
 		t.Fatalf("feedback payload = %q, want %q", fc.pubs[1].payload, "denied")
 	}
 }
+
+func waitForPublish(t *testing.T, fc *fakeClient, topic, payload string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fc.mu.Lock()
+		for _, p := range fc.pubs {
+			if p.topic == topic && (payload == "" || string(p.payload) == payload) {
+				fc.mu.Unlock()
+				return
+			}
+		}
+		fc.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no publish on %s with payload %q", topic, payload)
+}
+
+func TestSubmitPINOverlapsChallengeAndVerification(t *testing.T) {
+	key := testClientKey(t)
+	pin, err := deriveArgon2PIN("123456", 1, 64, 1)
+	if err != nil {
+		t.Fatalf("deriveArgon2PIN() error = %v", err)
+	}
+	fc := &fakeClient{}
+	cfg := config{
+		Action:                "disarm",
+		Device:                "shop",
+		FeedbackTopic:         "werkstatt/keypad/feedback",
+		ChallengeRequestTopic: "werkstatt/alarm/challenge/request",
+		ProofTopic:            "werkstatt/alarm/proof",
+		ResultTopic:           "werkstatt/alarm/result",
+		EventsTopic:           "werkstatt/alarm/events",
+		AttemptTimeout:        time.Second,
+		Lockout: pinLockoutConfig{
+			After: 3, Lock: time.Minute, HardAfter: 6, Hard: 5 * time.Minute,
+		},
+	}
+	r := newReader(cfg, key, pin)
+	r.client = fc
+	r.log = slog.Default()
+	r.alarmState = "armed_away"
+
+	r.submitPIN("123456")
+	waitForPublish(t, fc, "werkstatt/keypad/feedback", "verifying")
+
+	var req ChallengeRequest
+	fc.mu.Lock()
+	for _, p := range fc.pubs {
+		if p.topic == "werkstatt/alarm/challenge/request" {
+			if err := json.Unmarshal(p.payload, &req); err != nil {
+				fc.mu.Unlock()
+				t.Fatalf("challenge request invalid: %v", err)
+			}
+		}
+	}
+	fc.mu.Unlock()
+	if req.RequestID == "" {
+		t.Fatal("submitPIN did not request a challenge")
+	}
+
+	r.onChallenge(nil, fakeMQTTMessage{payload: mustJSON(t, ChallengeMessage{
+		V: EnvelopeVersion, RequestID: req.RequestID, KeyID: key.keyID, Action: "disarm",
+		Nonce: "abababababababababababababababababababababababababababababababab", Expires: 1766000000,
+	})})
+	waitForPublish(t, fc, "werkstatt/alarm/proof", "")
+}
+
+func TestSubmitPINWrongPINPublishesDenied(t *testing.T) {
+	key := testClientKey(t)
+	pin, err := deriveArgon2PIN("123456", 1, 64, 1)
+	if err != nil {
+		t.Fatalf("deriveArgon2PIN() error = %v", err)
+	}
+	fc := &fakeClient{}
+	cfg := config{
+		Action:                "disarm",
+		Device:                "shop",
+		FeedbackTopic:         "werkstatt/keypad/feedback",
+		ChallengeRequestTopic: "werkstatt/alarm/challenge/request",
+		ProofTopic:            "werkstatt/alarm/proof",
+		ResultTopic:           "werkstatt/alarm/result",
+		EventsTopic:           "werkstatt/alarm/events",
+		AttemptTimeout:        time.Second,
+		Lockout: pinLockoutConfig{
+			After: 3, Lock: time.Minute, HardAfter: 6, Hard: 5 * time.Minute,
+		},
+	}
+	r := newReader(cfg, key, pin)
+	r.client = fc
+	r.log = slog.Default()
+	r.alarmState = "armed_away"
+
+	r.submitPIN("000000")
+	waitForPublish(t, fc, "werkstatt/keypad/feedback", "denied")
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	return b
+}
+
+type fakeMQTTMessage struct{ payload []byte }
+
+func (m fakeMQTTMessage) Duplicate() bool   { return false }
+func (m fakeMQTTMessage) Qos() byte         { return 0 }
+func (m fakeMQTTMessage) Retained() bool    { return false }
+func (m fakeMQTTMessage) Topic() string     { return "" }
+func (m fakeMQTTMessage) MessageID() uint16 { return 0 }
+func (m fakeMQTTMessage) Payload() []byte   { return m.payload }
+func (m fakeMQTTMessage) Ack()              {}

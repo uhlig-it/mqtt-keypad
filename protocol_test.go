@@ -74,18 +74,111 @@ func TestCommandClientChallengeProof(t *testing.T) {
 	}
 
 	// A result for another request does not clear the attempt.
-	if _, _, matched := c.handleResult(CommandResult{V: EnvelopeVersion, RequestID: "other", Result: "ok"}); matched {
+	if _, matched := c.handleResult(CommandResult{V: EnvelopeVersion, RequestID: "other", Result: "ok"}); matched {
 		t.Fatal("handleResult() matched another request")
 	}
-	action, result, matched := c.handleResult(CommandResult{
+	timing, matched := c.handleResult(CommandResult{
 		V: EnvelopeVersion, RequestID: id, KeyID: "shop-keypad", Action: "disarm", Result: "ok", State: "disarmed",
 	})
-	if !matched || action != "disarm" || result != "ok" {
-		t.Fatalf("handleResult() = %q, %q, %v", action, result, matched)
+	if !matched || timing.Action != "disarm" || timing.Result != "ok" {
+		t.Fatalf("handleResult() = %+v, %v", timing, matched)
 	}
 	// The attempt is cleared, so a new one can start.
 	if _, _, ok := c.start("cmd:0", "shop"); !ok {
 		t.Fatal("start() refused after the previous attempt completed")
+	}
+}
+
+func TestCommandClientUnverifiedChallengeWaitsForVerification(t *testing.T) {
+	key := testClientKey(t)
+	c := newCommandClient(key)
+
+	id, _, ok := c.startUnverified("disarm", "shop")
+	if !ok {
+		t.Fatal("startUnverified() refused a fresh attempt")
+	}
+	ch := ChallengeMessage{
+		V: EnvelopeVersion, RequestID: id, KeyID: "shop-keypad", Action: "disarm",
+		Nonce: strings.Repeat("cd", 32), Expires: 1766000000,
+	}
+	if _, ok := c.handleChallenge(ch); ok {
+		t.Fatal("handleChallenge() signed before local PIN verification")
+	}
+	proof, hasProof, pending := c.markVerified(id, 0)
+	if !pending || !hasProof {
+		t.Fatalf("markVerified() = proof=%v hasProof=%v pending=%v, want proof", proof, hasProof, pending)
+	}
+	env, err := DecodeBase64URL(proof.Envelope)
+	if err != nil {
+		t.Fatalf("proof envelope not base64url: %v", err)
+	}
+	sig, err := DecodeBase64URL(proof.Signature)
+	if err != nil {
+		t.Fatalf("proof signature not base64url: %v", err)
+	}
+	if !ed25519.Verify(key.pub, env, sig) {
+		t.Fatal("proof signature does not verify")
+	}
+	// A second challenge for the same attempt is ignored.
+	if _, ok := c.handleChallenge(ch); ok {
+		t.Fatal("handleChallenge() accepted a duplicate challenge")
+	}
+	// The verified attempt still completes normally.
+	if _, matched := c.handleResult(CommandResult{V: EnvelopeVersion, RequestID: id, Result: "ok"}); !matched {
+		t.Fatal("handleResult() did not match the verified attempt")
+	}
+}
+
+func TestCommandClientUnverifiedChallengeAfterVerification(t *testing.T) {
+	key := testClientKey(t)
+	c := newCommandClient(key)
+
+	id, _, ok := c.startUnverified("disarm", "shop")
+	if !ok {
+		t.Fatal("startUnverified() refused a fresh attempt")
+	}
+	proof, hasProof, pending := c.markVerified(id, 0)
+	if !pending || hasProof {
+		t.Fatalf("markVerified() before challenge = proof=%v hasProof=%v pending=%v", proof, hasProof, pending)
+	}
+	proof, ok = c.handleChallenge(ChallengeMessage{
+		V: EnvelopeVersion, RequestID: id, KeyID: "shop-keypad", Action: "disarm",
+		Nonce: strings.Repeat("ef", 32), Expires: 1766000000,
+	})
+	if !ok {
+		t.Fatal("handleChallenge() did not sign after verification")
+	}
+	env, err := DecodeBase64URL(proof.Envelope)
+	if err != nil {
+		t.Fatalf("proof envelope not base64url: %v", err)
+	}
+	sig, err := DecodeBase64URL(proof.Signature)
+	if err != nil {
+		t.Fatalf("proof signature not base64url: %v", err)
+	}
+	if !ed25519.Verify(key.pub, env, sig) {
+		t.Fatal("proof signature does not verify")
+	}
+}
+
+func TestCommandClientCancelAndTimeoutDropUnverifiedAttempt(t *testing.T) {
+	key := testClientKey(t)
+	c := newCommandClient(key)
+	id, _, ok := c.startUnverified("disarm", "shop")
+	if !ok {
+		t.Fatal("startUnverified() refused a fresh attempt")
+	}
+	if !c.cancel(id) {
+		t.Fatal("cancel() did not clear the pending attempt")
+	}
+	if _, hasProof, pending := c.markVerified(id, 0); pending || hasProof {
+		t.Fatal("markVerified() released a cancelled attempt")
+	}
+	if _, ok := c.handleChallenge(ChallengeMessage{
+		V: EnvelopeVersion, RequestID: id, KeyID: "shop-keypad", Action: "disarm",
+		Nonce: strings.Repeat("ab", 32), Expires: 1766000000,
+	}); ok {
+		t.Fatal("handleChallenge() accepted a challenge for a cancelled attempt")
 	}
 }
 
