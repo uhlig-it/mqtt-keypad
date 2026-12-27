@@ -1,6 +1,44 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended"
+  "extends": ["config:recommended"],
+  "mode": "full",
+  "internalChecksFilter": "strict",
+  "postUpdateOptions": ["gomodTidy"],
+  "rebaseWhen": "behind-base-branch",
+  "packageRules": [
+    {
+      "description": "Automerge non-major dependency updates once the minimum release age has passed",
+      "matchManagers": ["gomod", "npm", "github-actions", "pre-commit"],
+      "matchUpdateTypes": ["digest", "pin", "patch", "minor"],
+      "minimumReleaseAge": "3 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false
+    },
+    {
+      "description": "Automerge non-major GitHub release updates once the minimum release age has passed",
+      "matchDatasources": ["github-releases"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "minimumReleaseAge": "3 days",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false
+    },
+    {
+      "description": "Keep major updates manual",
+      "matchUpdateTypes": ["major"],
+      "minimumReleaseAge": "7 days",
+      "automerge": false
+    },
+    {
+      "description": "Assign updates that require review to suhlig.",
+      "matchUpdateTypes": ["major"],
+      "assignees": ["suhlig"]
+    },
+    {
+      "description": "Assign digest and pin updates so a failing one reaches a human. Renovate skips the assignment while an automerge-enabled PR is green (assignAutomerge defaults to false), and adds it when checks fail.",
+      "matchUpdateTypes": ["digest", "pin"],
+      "assignees": ["suhlig"]
+    }
   ]
 }
